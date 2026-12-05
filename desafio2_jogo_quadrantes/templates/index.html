@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jogo dos Quadrantes - Teachable Machine</title>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@1.3.1/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@teachablemachine/image@0.8/dist/teachablemachine-image.min.js"></script>
+<style>
+  :root { --bg:#111827; --card:#1f2937; --txt:#f9fafb; --ok:#22c55e; --err:#ef4444; --accent:#3b82f6; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, sans-serif; background:var(--bg); color:var(--txt); }
+  header { padding:12px 20px; font-size:20px; font-weight:600; }
+  button { background:var(--accent); color:#fff; border:0; padding:12px 22px; font-size:18px; border-radius:10px; cursor:pointer; }
+  button:hover { filter:brightness(1.1); }
+  #loading { text-align:center; margin:60px 20px; font-size:18px; }
+  #game { display:none; gap:20px; padding:0 20px 20px; flex-wrap:wrap; justify-content:center; }
+  #side { width:260px; }
+  #webcam-container canvas { width:100%; border-radius:10px; }
+  .bar { margin:6px 0; font-size:14px; }
+  .bar div { height:8px; background:#374151; border-radius:4px; overflow:hidden; }
+  .bar span { display:block; height:100%; width:0; background:var(--accent); }
+  #arena { position:relative; width:min(560px,90vw); height:min(560px,90vw); background:var(--card); border-radius:12px; border:2px solid #374151; }
+  #arena::before, #arena::after { content:""; position:absolute; background:#374151; }
+  #arena::before { left:50%; top:0; width:1px; height:100%; }
+  #arena::after { top:50%; left:0; height:1px; width:100%; }
+  .zone { position:absolute; font-size:13px; color:#9ca3af; text-transform:uppercase; letter-spacing:1px; }
+  .z-up { top:8px; left:50%; transform:translateX(-50%); }
+  .z-down { bottom:8px; left:50%; transform:translateX(-50%); }
+  .z-left { left:10px; top:50%; transform:translateY(-50%); }
+  .z-right { right:10px; top:50%; transform:translateY(-50%); }
+  #ball { position:absolute; width:90px; height:90px; transform:translate(-50%,-50%); display:none; }
+  #ball img { width:100%; height:100%; object-fit:contain; filter:drop-shadow(0 4px 8px #0008); }
+  #ball.fallback { border-radius:50%; background:#facc15; box-shadow:0 0 20px #facc15aa; }
+  #ball.fallback img { display:none; }
+  #startBtn { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); display:none; font-size:24px; padding:16px 32px; z-index:2; }
+  #msg { position:absolute; left:0; right:0; top:50%; transform:translateY(-50%); text-align:center; font-size:44px; font-weight:700; pointer-events:none; }
+  #info { margin-top:12px; font-size:18px; }
+  #footer { margin-top:20px; padding-top:12px; border-top:1px solid #374151; font-size:12px; line-height:1.5; color:#9ca3af; }
+  #footer strong { color:var(--txt); }
+</style>
+</head>
+<body>
+<header>🐈 Jogo dos Quadrantes</header>
+
+<div id="loading">Carregando modelo e câmera…</div>
+
+<section id="game">
+  <div id="side">
+    <div id="webcam-container"></div>
+    <div id="bars"></div>
+    <div id="footer">
+      <strong>Desafio 02 - Teachable Machine Google</strong><br>
+      [2026.2] PROGRAMAÇÃO PARA APRENDIZAGEM DE MÁQUINA - UFPE<br>
+      Prof. Cleber Zanchettin<br>
+      Aluna: Geórgia Moreira Ribeiro
+      <br><span style="font-size:11px">Ícone: <a href="https://www.vecteezy.com/free-vector/siamese-cat" target="_blank" rel="noopener" style="color:#9ca3af">Siamese Cat Vectors by Vecteezy</a></span>
+    </div>
+  </div>
+  <div>
+    <div id="arena">
+      <span class="zone z-up">up</span><span class="zone z-down">down</span>
+      <span class="zone z-left">left</span><span class="zone z-right">right</span>
+      <div id="ball"><img src="{{ url_for('static', filename='img/siamese_cat_vecteezy.svg') }}" alt="" onerror="this.parentElement.classList.add('fallback')"></div>
+      <button id="startBtn">Vamos jogar?</button>
+      <div id="msg"></div>
+    </div>
+    <div id="info">Aguardando você aparecer na câmera…</div>
+  </div>
+</section>
+
+<script>
+// ===== Configurações =====
+const MODEL_URL = "{{ url_for('static', filename='model/model.json') }}";
+const METADATA_URL = "{{ url_for('static', filename='model/metadata.json') }}";
+const DIRS = ["left", "right", "up", "down"];   // classes de direção (minúsculas)
+const HUMAN = "human";                           // classe que libera o botão
+const MIN_PROB = 0.85;                           // confiança mínima
+const HOLD_FRAMES = 12;                          // frames seguidos para valer como resposta
+const TOTAL_ROUNDS = 10;
+const POS = { left:[18,50], right:[82,50], up:[50,18], down:[50,82] };  // % da arena
+
+let model, webcam, labels = [];
+let state = "waiting";   // waiting | playing | feedback | finished
+let target = null, round = 0, score = 0;
+let lastTop = null, hold = 0, humanHold = 0, noHumanFrames = 0;
+
+const $ = id => document.getElementById(id);
+
+async function init() {
+  try {
+    model = await tmImage.load(MODEL_URL, METADATA_URL);
+    labels = model.getClassLabels();
+    $("bars").innerHTML = labels.map((l, i) =>
+      `<div class="bar">${l}<div><span id="bar${i}"></span></div></div>`).join("");
+    webcam = new tmImage.Webcam(260, 260, true);
+    await webcam.setup();
+    await webcam.play();
+    $("webcam-container").appendChild(webcam.canvas);
+    $("loading").style.display = "none";
+    $("game").style.display = "flex";
+    requestAnimationFrame(loop);
+  } catch (e) {
+    console.error(e);
+    $("loading").innerHTML = "Erro: " + e.message +
+      "<br><small>Confira se os arquivos do modelo estão em static/model/ (veja /health) e se a câmera foi permitida.</small>";
+  }
+}
+
+async function loop() {
+  webcam.update();
+  const preds = await model.predict(webcam.canvas);
+  let best = preds[0];
+  preds.forEach((p, i) => {
+    $("bar" + i).style.width = (p.probability * 100) + "%";
+    if (p.probability > best.probability) best = p;
+  });
+  handle(best.className.toLowerCase(), best.probability);
+  requestAnimationFrame(loop);
+}
+
+function handle(cls, prob) {
+  const confident = prob >= MIN_PROB;
+
+  if (state === "waiting" || state === "finished") {
+    if (confident && cls === HUMAN) { humanHold++; noHumanFrames = 0; }
+    else { humanHold = 0; noHumanFrames++; }
+    if (humanHold >= 5) $("startBtn").style.display = "block";
+    else if (noHumanFrames > 30) $("startBtn").style.display = "none";
+    return;
+  }
+
+  if (state === "playing") {
+    if (confident && DIRS.includes(cls)) {
+      hold = (cls === lastTop) ? hold + 1 : 1;
+      lastTop = cls;
+      $("info").textContent = `Rodada ${round}/${TOTAL_ROUNDS} | Pontos: ${score} | Detectando: ${cls} (${Math.min(hold, HOLD_FRAMES)}/${HOLD_FRAMES})`;
+      if (hold >= HOLD_FRAMES) answer(cls);
+    } else {
+      hold = 0; lastTop = null;
+      $("info").textContent = `Rodada ${round}/${TOTAL_ROUNDS} | Pontos: ${score} | Em qual quadrante está a bolinha?`;
+    }
+  }
+}
+
+function newRound() {
+  round++;
+  target = DIRS[Math.floor(Math.random() * DIRS.length)];
+  const [x, y] = POS[target];
+  const ball = $("ball");
+  ball.style.left = x + "%"; ball.style.top = y + "%"; ball.style.display = "block";
+  $("msg").textContent = "";
+  hold = 0; lastTop = null;
+  state = "playing";
+}
+
+function answer(cls) {
+  state = "feedback";
+  const ok = cls === target;
+  if (ok) score++;
+  $("msg").textContent = ok ? "✅ Acertou!" : `❌ Errou (era ${target})`;
+  $("msg").style.color = ok ? "var(--ok)" : "var(--err)";
+  $("info").textContent = `Você indicou: ${cls} | Pontos: ${score}`;
+  setTimeout(() => (round >= TOTAL_ROUNDS ? finish() : newRound()), 1500);
+}
+
+function finish() {
+  state = "finished";
+  $("ball").style.display = "none";
+  $("msg").style.color = "var(--txt)";
+  $("msg").textContent = `Fim! ${score}/${TOTAL_ROUNDS}`;
+  $("info").textContent = "Apareça na câmera (human) para jogar de novo.";
+  humanHold = 0; noHumanFrames = 0;
+}
+
+$("startBtn").onclick = () => {
+  $("startBtn").style.display = "none";
+  $("msg").textContent = "";
+  round = 0; score = 0; humanHold = 0;
+  newRound();
+};
+
+init();
+</script>
+</body>
+</html>

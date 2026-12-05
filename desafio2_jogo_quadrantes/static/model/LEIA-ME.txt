@@ -1,0 +1,4 @@
+Coloque aqui os 3 arquivos exportados do Teachable Machine (TensorFlow.js):
+  model.json
+  metadata.json
+  weights.bin
